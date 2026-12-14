@@ -1,0 +1,126 @@
+name: Auto Build Android APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build & Publish Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    env:
+      EXPO_PUBLIC_DECORIA_API_URL: ${{ secrets.EXPO_PUBLIC_DECORIA_API_URL || 'https://decoria.az/api/v1' }}
+      EXPO_PUBLIC_DECORIA_API_KEY: ${{ secrets.EXPO_PUBLIC_DECORIA_API_KEY }}
+      EXPO_PUBLIC_GULLERIM_API_MODE: ${{ secrets.EXPO_PUBLIC_GULLERIM_API_MODE || 'botble' }}
+      EXPO_PUBLIC_GULLERIM_API_URL: ${{ secrets.EXPO_PUBLIC_GULLERIM_API_URL || 'https://gullerim.az/api/v1' }}
+      EXPO_PUBLIC_GULLERIM_API_KEY: ${{ secrets.EXPO_PUBLIC_GULLERIM_API_KEY }}
+      EXPO_PUBLIC_GULLERIM_MOBILE_API_URL: ${{ secrets.EXPO_PUBLIC_GULLERIM_MOBILE_API_URL || 'https://gullerim.az/api/mobile/v1' }}
+      EXPO_PUBLIC_GULLERIM_MOBILE_API_KEY: ${{ secrets.EXPO_PUBLIC_GULLERIM_MOBILE_API_KEY }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('package-lock.json', 'app.json') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify TypeScript & ESLint
+        run: |
+          npx tsc --noEmit
+          npx expo lint
+
+      - name: Bump Android versionCode for seamless in-place updates
+        run: |
+          node -e '
+            const fs = require("fs");
+            const cfg = JSON.parse(fs.readFileSync("app.json", "utf8"));
+            const buildNum = Number(process.env.GITHUB_RUN_NUMBER || 1);
+            cfg.expo.version = `1.0.${buildNum}`;
+            cfg.expo.android = cfg.expo.android || {};
+            cfg.expo.android.versionCode = buildNum;
+            fs.writeFileSync("app.json", JSON.stringify(cfg, null, 2));
+            console.log(`Set app version to ${cfg.expo.version} (versionCode ${buildNum})`);
+          '
+
+      - name: Generate Android native project (Expo Prebuild)
+        run: CI=1 npx expo prebuild --platform android --clean
+
+      - name: Build Release APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Prepare APK artifact
+        run: |
+          cp android/app/build/outputs/apk/release/app-release.apk gullerim-decoria.apk
+          ls -lh gullerim-decoria.apk
+
+      - name: Upload APK to Workflow Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gullerim-decoria-apk-v1.0.${{ github.run_number }}
+          path: gullerim-decoria.apk
+          retention-days: 30
+
+      - name: Move `latest` tag to current commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -f latest
+          git push -f origin refs/tags/latest
+
+      - name: Publish updated APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: "Güllərim & Decoria APK (v1.0.${{ github.run_number }})"
+          make_latest: true
+          body: |
+            ## Güllərim & Decoria — Avtomatik Yenilənən Android APK
+
+            - **Versiya:** `v1.0.${{ github.run_number }}`
+            - **Commit:** `${{ github.sha }}`
+            - **Platforma:** Android (`.apk` — birbaşa quraşdırıla bilən versiya)
+
+            ### Quraşdırma
+            1. Aşağıdakı **`gullerim-decoria.apk`** faylını Android telefonunuza endirin.
+            2. Fayla toxunub quraşdırın (əgər əvvəlki versiya varsa, birbaşa **Yenilə** seçin).
+          files: |
+            gullerim-decoria.apk
